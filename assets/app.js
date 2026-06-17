@@ -25,14 +25,17 @@ let hoverLine = null;
 let particles = [];
 let animFrameId = null;
 
+// --- Last detection for canvas drawing ---
+let lastDetection = null;
+
 function getCenter(msg) {
     // Format 1: { bounding_boxes: [{x, y, width, height, ...}] }
     if (msg.bounding_boxes && msg.bounding_boxes.length > 0) {
         const bb = msg.bounding_boxes[0];
-        return bb.x + bb.width / 2;
+        if (bb.x != null && bb.width != null) return bb.x + bb.width / 2;
     }
     // Format 2: { x, y, width, height, ... } (from main.py)
-    if (msg.x !== undefined && msg.width !== undefined) {
+    if (msg.x != null && msg.width != null) {
         return msg.x + msg.width / 2;
     }
     return null;
@@ -67,7 +70,6 @@ function checkTriggerLines(msg) {
         }
     }
     lastCenterX = cx;
-    renderCanvas();
 }
 
 function updateTimingStatus(status, elapsedMs) {
@@ -136,9 +138,11 @@ function initSocketIO() {
 
     socket.on('detection', async (message) => {
         checkTriggerLines(message);
+        lastDetection = message;
         printDetection(message);
         renderDetections();
         updateFeedback(message);
+        renderCanvas();
     });
 
 }
@@ -302,14 +306,15 @@ function resetConfidence() {
 function renderCanvas() {
     const canvas = document.getElementById('triggerCanvas');
     if (!canvas) return;
-    const iframe = document.getElementById('dynamicIframe');
-    canvas.width  = iframe.offsetWidth  || 1024;
-    canvas.height = iframe.offsetHeight || 768;
+    const container = document.getElementById('videoFeedContainer');
+    canvas.width  = container.offsetWidth  || 1024;
+    canvas.height = container.offsetHeight || 768;
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     _drawLine(ctx, lineA, '#8b1a1a', 'Linie A', hoverLine === 'A' || draggingLine === 'A', canvas.height);
     _drawLine(ctx, lineB, '#E05A2B', 'Linie B', hoverLine === 'B' || draggingLine === 'B', canvas.height);
+    _drawBoundingBox(ctx, canvas.width, canvas.height);
     _drawTimingOverlay(ctx, canvas.width, canvas.height);
 
     for (const p of particles) {
@@ -347,6 +352,39 @@ function _drawLine(ctx, x, color, label, highlighted, canvasHeight) {
     ctx.fillRect(cx - textW / 2, 6, textW, 20);
     ctx.fillStyle = '#fff';
     ctx.fillText(label, cx, 20);
+    ctx.restore();
+}
+
+function _drawBoundingBox(ctx, w, h) {
+    if (!lastDetection) return;
+    const d = lastDetection;
+    if (d.x == null || d.y == null || d.width == null || d.height == null) return;
+
+    // Coords may be pixel-space (>1) or normalized (0-1).
+    // Determine scale by checking if values look like pixels.
+    const isPixel = d.x > 1 || d.y > 1 || d.width > 1 || d.height > 1;
+    // The framework image is 1280x960 (4:3). Use canvas dimensions to scale.
+    const scaleX = isPixel ? w / 1280 : w;
+    const scaleY = isPixel ? h / 960  : h;
+
+    const bx = d.x * scaleX;
+    const by = d.y * scaleY;
+    const bw = d.width  * scaleX;
+    const bh = d.height * scaleY;
+
+    const label = `${d.content} (${(d.confidence * 100).toFixed(0)}%)`;
+    ctx.save();
+    ctx.strokeStyle = '#8b1a1a';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([]);
+    ctx.strokeRect(bx, by, bw, bh);
+    // Label background
+    ctx.font = 'bold 13px Arial, sans-serif';
+    const textW = ctx.measureText(label).width + 10;
+    ctx.fillStyle = '#8b1a1a';
+    ctx.fillRect(bx, by - 22, textW, 20);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, bx + 5, by - 7);
     ctx.restore();
 }
 

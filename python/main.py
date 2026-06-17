@@ -22,14 +22,15 @@ ui.on_message("override_th", safe_override_threshold)
 def send_detections_to_ui(detections: dict):
   for key, values in detections.items():
     for value in values:
+      bb = value.get("bounding_boxes", [{}])[0] if value.get("bounding_boxes") else value
       entry = {
         "content": key,
         "confidence": value.get("value", value.get("confidence")),
         "timestamp": datetime.now(UTC).isoformat(),
-        "x": value.get("x"),
-        "y": value.get("y"),
-        "width": value.get("width"),
-        "height": value.get("height"),
+        "x": bb.get("x"),
+        "y": bb.get("y"),
+        "width": bb.get("width"),
+        "height": bb.get("height"),
       }
       ui.send_message("detection", message=entry)
 

@@ -755,9 +755,8 @@ body > div {
 }
 
 @media (max-width: 1024px) {
-    #videoFeedContainer iframe {
-        width: 100%;
-        aspect-ratio: 1024 / 768;
+    .controls-row {
+        flex-direction: column;
     }
 }
 
@@ -794,13 +793,19 @@ body > div {
     position: relative;
     display: block;
     width: 100%;
+    padding-top: 75%; /* 4:3 */
+    overflow: hidden;
+    background: #000;
 }
 
-#videoFeedContainer iframe {
-    display: block;
+#videoFeedContainer iframe,
+#videoFeedContainer #videoPlaceholder {
+    position: absolute;
+    top: 0;
+    left: 0;
     width: 100%;
-    height: auto;
-    aspect-ratio: 4 / 3;
+    height: 100%;
+    border: 0;
 }
 
 #triggerCanvas {
