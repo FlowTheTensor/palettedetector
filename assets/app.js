@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: Copyright (C) Arduino s.r.l. and/or its affiliated companies
+//
+// SPDX-License-Identifier: MPL-2.0
+
+const recentDetectionsElement = document.getElementById('recentDetections');
+const feedbackContentElement = document.getElementById('feedback-content');
+const MAX_RECENT_SCANS = 5;
+let scans = [];
+const socket = io(`http://${window.location.host}`); // Initialize socket.io connection
+let errorContainer = document.getElementById('error-container');
+
+// --- Zeitmessung ---
+let lineA = 256;
+let lineB = 768;
+let timeAtLineA = null;
+let lastCenterX = null;
+let timingStatus = 'Warte auf Linie A…';
+let timingResultMs = null;
+
+// --- Drag state ---
+let draggingLine = null;
+let hoverLine = null;
+
+// --- Fireworks ---
+let particles = [];
+let animFrameId = null;
+
+function getCenter(msg) {
+    // Format 1: { bounding_boxes: [{x, y, width, height, ...}] }
+    if (msg.bounding_boxes && msg.bounding_boxes.length > 0) {
+        const bb = msg.bounding_boxes[0];
+        return bb.x + bb.width / 2;
+    }
+    // Format 2: { x, y, width, height, ... } (from main.py)
+    if (msg.x !== undefined && msg.width !== undefined) {
+        return msg.x + msg.width / 2;
+    }
+    return null;
+}
+
+function checkTriggerLines(msg) {
+    const rawCx = getCenter(msg);
+    if (rawCx === null) return;
+
+    // Normalize to 0-1: Arduino framework returns normalized coords (0.0-1.0).
+    // If value is > 1 it's in pixel space, divide by 1280 to normalize.
+    const cx = rawCx > 1 ? rawCx / 1280 : rawCx;
+    const la = lineA / 1280;
+    const lb = lineB / 1280;
+
+    if (lastCenterX !== null) {
+        const crossedA = (lastCenterX - la) * (cx - la) < 0;
+        const crossedB = (lastCenterX - lb) * (cx - lb) < 0;
+
+        if (crossedA) {
+            timeAtLineA = Date.now();
+            timingStatus = 'Linie A überfahren – warte auf Linie B…';
+            timingResultMs = null;
+            triggerFireworks('A');
+        }
+        if (crossedB && timeAtLineA !== null) {
+            const elapsed = Date.now() - timeAtLineA;
+            timingResultMs = elapsed;
+            timingStatus = (elapsed / 1000).toFixed(3) + ' s';
+            timeAtLineA = null;
+            triggerFireworks('B');
+        }
+    }
+    lastCenterX = cx;
+    renderCanvas();
+}
+
+function updateTimingStatus(status, elapsedMs) {
+    timingStatus = status;
+    timingResultMs = elapsedMs !== null ? elapsedMs : null;
+    renderCanvas();
+}
+
+function resetTiming() {
+    timeAtLineA = null;
+    lastCenterX = null;
+    timingStatus = 'Warte auf Linie A…';
+    timingResultMs = null;
+    renderCanvas();
+}
+
+// Start the application
+document.addEventListener('DOMContentLoaded', () => {
+    initSocketIO();
+    initializeConfidenceSlider();
+    initializeTriggerLines();
+    updateFeedback(null);
+    renderDetections();
+
+    // Popover logic
+    const confidencePopoverText = "Minimum confidence score for detected objects. Lower values show more results but may include false positives.";
+    const feedbackPopoverText = "When the camera detects an object like cat, cell phone, clock, cup, dog or potted plant, a picture and a message will be shown here.";
+
+    document.querySelectorAll('.info-btn.confidence').forEach(img => {
+        const popover = img.nextElementSibling;
+        img.addEventListener('mouseenter', () => {
+            popover.textContent = confidencePopoverText;
+            popover.style.display = 'block';
+        });
+        img.addEventListener('mouseleave', () => {
+            popover.style.display = 'none';
+        });
+    });
+
+    document.querySelectorAll('.info-btn.feedback').forEach(img => {
+        const popover = img.nextElementSibling;
+        img.addEventListener('mouseenter', () => {
+            popover.textContent = feedbackPopoverText;
+            popover.style.display = 'block';
+        });
+        img.addEventListener('mouseleave', () => {
+            popover.style.display = 'none';
+        });
+    });
+});
+
+function initSocketIO() {
+    socket.on('connect', () => {
+        if (errorContainer) {
+            errorContainer.style.display = 'none';
+            errorContainer.textContent = '';
+        }
+    });
+
+    socket.on('disconnect', () => {
+        if (errorContainer) {
+            errorContainer.textContent = 'Connection to the board lost. Please check the connection.';
+            errorContainer.style.display = 'block';
+        }
+    });
+
+    socket.on('detection', async (message) => {
+        checkTriggerLines(message);
+        printDetection(message);
+        renderDetections();
+        updateFeedback(message);
+    });
+
+}
+
+function updateFeedback(detection) {
+    const objectInfo = {
+        "cat": { text: "Meow!", gif: "cat.webp" },
+        "cell phone": { text: "Stay connected", gif: "phone.webp" },
+        "clock": { text: "Time to go", gif: "clock.webp" },
+        "cup": { text: "Need a break?", gif: "cup.webp" },
+        "dog": { text: "Walkies?", gif: "dog.webp" },
+        "potted plant": { text: "Glow your ideas!", gif: "plant.webp" }
+    };
+
+    if (detection && objectInfo[detection.content]) {
+        const info = objectInfo[detection.content];
+        const confidence = Math.floor(detection.confidence * 100);
+        feedbackContentElement.innerHTML = `
+            <div class="feedback-detection">
+                <div class="percentage">${confidence}%</div>
+                <img src="img/${info.gif}" alt="${detection.content}">
+                <p>${info.text}</p>
+            </div>
+        `;
+    } else {
+        feedbackContentElement.innerHTML = `
+            <img src="img/stars.svg" alt="Stars">
+            <p class="feedback-text">System response will appear here</p>
+        `;
+    }
+}
+
+function printDetection(newDetection) {
+    scans.unshift(newDetection);
+    if (scans.length > MAX_RECENT_SCANS) { scans.pop(); }
+}
+
+// Function to render the list of scans
+function renderDetections() {
+    // Clear the list
+    recentDetectionsElement.innerHTML = ``;
+
+    if (scans.length === 0) {
+        recentDetectionsElement.innerHTML = `
+            <div class="no-recent-scans">
+                <img src="./img/no-face.svg">
+                No object detected yet
+            </div>
+        `;
+        return;
+    }
+
+    scans.forEach((scan) => {
+        const row = document.createElement('div');
+        row.className = 'scan-container';
+
+        // Create a container for content and time
+        const cellContainer = document.createElement('span');
+        cellContainer.className = 'scan-cell-container cell-border';
+
+        // Content (text + icon)
+        const contentText = document.createElement('span');
+        contentText.className = 'scan-content';
+		const value = scan.confidence;
+		const result = Math.floor(value * 1000) / 10;
+        contentText.innerHTML = `${result}% - ${scan.content}`;
+
+        // Time
+        const timeText = document.createElement('span');
+        timeText.className = 'scan-content-time';
+        timeText.textContent = new Date(scan.timestamp).toLocaleString('it-IT').replace(',', ' -');
+
+        // Append content and time to the container
+        cellContainer.appendChild(contentText);
+        cellContainer.appendChild(timeText);
+
+        row.appendChild(cellContainer);
+        recentDetectionsElement.appendChild(row);
+    });
+}
+
+
+function initializeConfidenceSlider() {
+    const confidenceSlider = document.getElementById('confidenceSlider');
+    const confidenceInput = document.getElementById('confidenceInput');
+    const confidenceResetButton = document.getElementById('confidenceResetButton');
+
+    confidenceSlider.addEventListener('input', updateConfidenceDisplay);
+    confidenceSlider.addEventListener('input', () => { confidenceSlider.dataset.userChanged = 'true'; });
+    confidenceInput.addEventListener('input', handleConfidenceInputChange);
+    confidenceInput.addEventListener('blur', validateConfidenceInput);
+    updateConfidenceDisplay();
+
+    confidenceResetButton.addEventListener('click', (e) => {
+        if (e.target.classList.contains('reset-icon') || e.target.closest('.reset-icon')) {
+            resetConfidence();
+        }
+    });
+}
+
+function handleConfidenceInputChange() {
+    const confidenceInput = document.getElementById('confidenceInput');
+    const confidenceSlider = document.getElementById('confidenceSlider');
+
+    let value = parseFloat(confidenceInput.value);
+
+    if (isNaN(value)) value = 0.5;
+    if (value < 0) value = 0;
+    if (value > 1) value = 1;
+
+    confidenceSlider.value = value;
+    updateConfidenceDisplay();
+}
+
+function validateConfidenceInput() {
+    const confidenceInput = document.getElementById('confidenceInput');
+    let value = parseFloat(confidenceInput.value);
+
+    if (isNaN(value)) value = 0.5;
+    if (value < 0) value = 0;
+    if (value > 1) value = 1;
+
+    confidenceInput.value = value.toFixed(2);
+
+    handleConfidenceInputChange();
+}
+
+function updateConfidenceDisplay() {
+    const confidenceSlider = document.getElementById('confidenceSlider');
+    const confidenceInput = document.getElementById('confidenceInput');
+    const confidenceValueDisplay = document.getElementById('confidenceValueDisplay');
+    const sliderProgress = document.getElementById('sliderProgress');
+
+    const value = parseFloat(confidenceSlider.value);
+    if (confidenceSlider.dataset.userChanged === 'true') {
+        socket.emit('override_th', value); // nur bei Benutzerinteraktion senden
+    }
+    const percentage = (value - confidenceSlider.min) / (confidenceSlider.max - confidenceSlider.min) * 100;
+
+    const displayValue = value.toFixed(2);
+    confidenceValueDisplay.textContent = displayValue;
+
+    if (document.activeElement !== confidenceInput) {
+        confidenceInput.value = displayValue;
+    }
+
+    sliderProgress.style.width = percentage + '%';
+    confidenceValueDisplay.style.left = percentage + '%';
+}
+
+function resetConfidence() {
+    const confidenceSlider = document.getElementById('confidenceSlider');
+    const confidenceInput = document.getElementById('confidenceInput');
+
+    confidenceSlider.value = '0.5';
+    confidenceSlider.dataset.userChanged = 'true';
+    confidenceInput.value = '0.50';
+    updateConfidenceDisplay();
+}
+
+function renderCanvas() {
+    const canvas = document.getElementById('triggerCanvas');
+    if (!canvas) return;
+    const iframe = document.getElementById('dynamicIframe');
+    canvas.width  = iframe.offsetWidth  || 1024;
+    canvas.height = iframe.offsetHeight || 768;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    _drawLine(ctx, lineA, '#8b1a1a', 'Linie A', hoverLine === 'A' || draggingLine === 'A', canvas.height);
+    _drawLine(ctx, lineB, '#E05A2B', 'Linie B', hoverLine === 'B' || draggingLine === 'B', canvas.height);
+    _drawTimingOverlay(ctx, canvas.width, canvas.height);
+
+    for (const p of particles) {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, p.alpha);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    }
+}
+
+function _drawLine(ctx, x, color, label, highlighted, canvasHeight) {
+    const scaleX = ctx.canvas.width / 1280;
+    const cx = x * scaleX;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = highlighted ? 3 : 2;
+    ctx.setLineDash([8, 4]);
+    if (highlighted) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 10;
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, canvasHeight);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = color;
+    ctx.font = `bold ${highlighted ? 14 : 13}px sans-serif`;
+    ctx.textAlign = 'center';
+    const textW = ctx.measureText(label).width + 12;
+    ctx.fillRect(cx - textW / 2, 6, textW, 20);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, cx, 20);
+    ctx.restore();
+}
+
+function _drawTimingOverlay(ctx, w, h) {
+    const barH = 38;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+    ctx.fillRect(0, h - barH, w, barH);
+    if (timingResultMs !== null) {
+        ctx.fillStyle = '#4DF0C0';
+        ctx.font = 'bold 22px "Roboto Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText((timingResultMs / 1000).toFixed(3) + ' s', w / 2, h - barH / 2 + 8);
+    } else {
+        ctx.fillStyle = '#ddd';
+        ctx.font = '13px "Open Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(timingStatus, w / 2, h - barH / 2 + 5);
+    }
+    ctx.restore();
+}
+
+// --- Fireworks ---
+function triggerFireworks(line) {
+    const canvas = document.getElementById('triggerCanvas');
+    if (!canvas) return;
+    const scaleX = (canvas.width || 1024) / 1280;
+    const cx = (line === 'A' ? lineA : lineB) * scaleX;
+    const cy = (canvas.height || 768) * 0.5;
+    const count = line === 'B' ? 110 : 65;
+    for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 2 + Math.random() * (line === 'B' ? 8 : 5);
+        particles.push({
+            x: cx, y: cy,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 1.5,
+            alpha: 1,
+            color: `hsl(${Math.floor(Math.random() * 360)}, 90%, 60%)`,
+            size: 2 + Math.random() * (line === 'B' ? 5 : 3.5),
+            decay: 0.012 + Math.random() * 0.016,
+        });
+    }
+    if (!animFrameId) _animateLoop();
+}
+
+function _animateLoop() {
+    for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += 0.18;
+        p.alpha -= p.decay;
+    }
+    particles = particles.filter(p => p.alpha > 0.01);
+    renderCanvas();
+    if (particles.length > 0) {
+        animFrameId = requestAnimationFrame(_animateLoop);
+    } else {
+        animFrameId = null;
+    }
+}
+
+// --- Canvas drag handling ---
+function _getCanvasX(e, canvas) {
+    const rect = canvas.getBoundingClientRect();
+    return (e.clientX - rect.left) * (canvas.width / rect.width);
+}
+
+function _nearLine(canvasX, canvas) {
+    const scaleX = canvas.width / 1280;
+    const threshold = Math.max(10, scaleX * 12);
+    if (Math.abs(canvasX - lineA * scaleX) < threshold) return 'A';
+    if (Math.abs(canvasX - lineB * scaleX) < threshold) return 'B';
+    return null;
+}
+
+function initializeTriggerLines() {
+    const canvas = document.getElementById('triggerCanvas');
+    const resetBtn = document.getElementById('timingResetButton');
+
+    canvas.addEventListener('mousedown', (e) => {
+        const cx = _getCanvasX(e, canvas);
+        const near = _nearLine(cx, canvas);
+        if (near) {
+            draggingLine = near;
+            canvas.style.cursor = 'ew-resize';
+            e.preventDefault();
+        }
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+        const cx = _getCanvasX(e, canvas);
+        if (draggingLine) {
+            const val = Math.round(cx / (canvas.width / 1280));
+            const clamped = Math.max(0, Math.min(1280, val));
+            if (draggingLine === 'A') lineA = clamped;
+            else lineB = clamped;
+            renderCanvas();
+        } else {
+            const near = _nearLine(cx, canvas);
+            if (near !== hoverLine) {
+                hoverLine = near;
+                canvas.style.cursor = near ? 'ew-resize' : 'default';
+                renderCanvas();
+            }
+        }
+    });
+
+    canvas.addEventListener('mouseup', () => {
+        draggingLine = null;
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+        draggingLine = null;
+        if (hoverLine !== null) {
+            hoverLine = null;
+            canvas.style.cursor = 'default';
+            renderCanvas();
+        }
+    });
+
+    if (resetBtn) resetBtn.addEventListener('click', resetTiming);
+
+    document.getElementById('dynamicIframe').addEventListener('load', renderCanvas);
+    window.addEventListener('resize', renderCanvas);
+    const ro = new ResizeObserver(renderCanvas);
+    ro.observe(document.getElementById('videoFeedContainer'));
+
+    renderCanvas();
+}
