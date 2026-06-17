@@ -792,8 +792,8 @@ body > div {
 #videoFeedContainer {
     position: relative;
     display: block;
-    width: 100%;
-    padding-top: 75%; /* 4:3 */
+    width: 740px;
+    height: 560px;
     overflow: hidden;
     background: #000;
 }

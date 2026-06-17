@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const recentDetectionsElement = document.getElementById('recentDetections');
-const feedbackContentElement = document.getElementById('feedback-content');
 const MAX_RECENT_SCANS = 5;
 let scans = [];
 const socket = io(`http://${window.location.host}`); // Initialize socket.io connection
@@ -13,9 +12,15 @@ let errorContainer = document.getElementById('error-container');
 let lineA = 256;
 let lineB = 768;
 let timeAtLineA = null;
-let lastCenterX = null;
 let timingStatus = 'Warte auf Linie A…';
 let timingResultMs = null;
+
+// --- Position buffer ---
+// Stores last N normalized x-positions. Used to determine stable region.
+const POS_BUFFER_SIZE = 8;
+const posBuffer = [];   // { cx, ts }
+// State: 'idle' | 'armed' (seen left-of-A) | 'timing' (crossed A) | 'done'
+let timingState = 'idle';
 
 // --- Drag state ---
 let draggingLine = null;
@@ -27,6 +32,17 @@ let animFrameId = null;
 
 // --- Last detection for canvas drawing ---
 let lastDetection = null;
+
+// --- Trajectory ---
+// Stores normalized {cx, cy, ts} for drawing. Reset on direction reversal.
+const TRAJ_MAX = 60;
+const DIRECTION_FLIP_THRESHOLD = 0.04; // min delta to count as reversal
+let trajectoryPoints = [];  // { cx, cy }
+let trajLastDx = 0;         // last horizontal movement direction
+
+// --- FPS ---
+let fpsTimestamps = [];     // timestamps of recent detections
+let currentFps = 0;
 
 function getCenter(msg) {
     // Format 1: { bounding_boxes: [{x, y, width, height, ...}] }
@@ -43,47 +59,122 @@ function getCenter(msg) {
 
 function checkTriggerLines(msg) {
     const rawCx = getCenter(msg);
-    if (rawCx === null) return;
+    if (rawCx === null) {
+        console.log('[Trigger] getCenter returned null, msg:', msg);
+        return;
+    }
 
-    // Normalize to 0-1: Arduino framework returns normalized coords (0.0-1.0).
-    // If value is > 1 it's in pixel space, divide by 1280 to normalize.
+    // Normalize to 0-1: coords > 1 are pixel-space (divide by 1280)
     const cx = rawCx > 1 ? rawCx / 1280 : rawCx;
     const la = lineA / 1280;
     const lb = lineB / 1280;
 
-    if (lastCenterX !== null) {
-        const crossedA = (lastCenterX - la) * (cx - la) < 0;
-        const crossedB = (lastCenterX - lb) * (cx - lb) < 0;
+    // Push to rolling buffer
+    posBuffer.push({ cx, ts: Date.now() });
+    if (posBuffer.length > POS_BUFFER_SIZE) posBuffer.shift();
 
-        if (crossedA) {
-            timeAtLineA = Date.now();
+    // --- Trajectory & FPS ---
+    _updateTrajectory(msg, cx);
+    _updateFps();
+
+    // Median of buffered x positions for noise resilience
+    const sorted = posBuffer.map(p => p.cx).sort((a, b) => a - b);
+    const medCx = sorted[Math.floor(sorted.length / 2)];
+
+    console.log(`[Trigger] cx=${cx.toFixed(3)} med=${medCx.toFixed(3)} la=${la.toFixed(3)} lb=${lb.toFixed(3)} state=${timingState}`);
+
+    if (timingState === 'idle') {
+        // Arm when object is clearly left of line A
+        if (medCx < la) {
+            timingState = 'armed';
+            console.log('[Trigger] Armed – Palette links von Linie A gesehen');
+        }
+    } else if (timingState === 'armed') {
+        // Start timer when object crosses to the right of line A
+        if (medCx >= la) {
+            timeAtLineA = posBuffer[posBuffer.length - 1].ts;
+            timingState = 'timing';
             timingStatus = 'Linie A überfahren – warte auf Linie B…';
             timingResultMs = null;
             triggerFireworks('A');
+            console.log('[Trigger] Linie A überfahren! Timer gestartet.');
         }
-        if (crossedB && timeAtLineA !== null) {
+    } else if (timingState === 'timing') {
+        // Stop timer when object reaches line B
+        if (medCx >= lb) {
             const elapsed = Date.now() - timeAtLineA;
             timingResultMs = elapsed;
             timingStatus = (elapsed / 1000).toFixed(3) + ' s';
-            timeAtLineA = null;
+            timingState = 'done';
             triggerFireworks('B');
+            console.log('[Trigger] Linie B überfahren! Zeit:', timingStatus);
         }
     }
-    lastCenterX = cx;
+    // 'done' stays until reset
+
+    _syncTimingDOM();
+    renderCanvas();
 }
 
 function updateTimingStatus(status, elapsedMs) {
     timingStatus = status;
     timingResultMs = elapsedMs !== null ? elapsedMs : null;
+    _syncTimingDOM();
     renderCanvas();
+}
+
+function _syncTimingDOM() {
+    const resultEl = document.getElementById('timing-result-display');
+    const statusEl = document.getElementById('timing-status-display');
+    if (resultEl) resultEl.textContent = timingResultMs !== null ? (timingResultMs / 1000).toFixed(3) + ' s' : '–';
+    if (statusEl) statusEl.textContent = timingStatus;
 }
 
 function resetTiming() {
     timeAtLineA = null;
-    lastCenterX = null;
+    timingState = 'idle';
+    posBuffer.length = 0;
+    trajectoryPoints = [];
+    trajLastDx = 0;
     timingStatus = 'Warte auf Linie A…';
     timingResultMs = null;
+    _syncTimingDOM();
     renderCanvas();
+}
+
+function _updateTrajectory(msg, cx) {
+    // Get normalized y center too
+    let cy = 0.5;
+    const d = lastDetection || msg;
+    if (d) {
+        const isPixel = d.y > 1 || d.height > 1;
+        if (d.y != null && d.height != null) {
+            cy = isPixel ? (d.y + d.height / 2) / 960 : d.y + d.height / 2;
+        }
+    }
+
+    if (trajectoryPoints.length > 0) {
+        const dx = cx - trajectoryPoints[trajectoryPoints.length - 1].cx;
+        // Detect direction reversal: current dx opposes previous direction by threshold
+        if (Math.abs(dx) > DIRECTION_FLIP_THRESHOLD &&
+            trajLastDx !== 0 &&
+            Math.sign(dx) !== Math.sign(trajLastDx)) {
+            trajectoryPoints = [];
+            console.log('[Traj] Richtungswechsel erkannt – Trajektorie zurückgesetzt');
+        }
+        if (Math.abs(dx) > 0.001) trajLastDx = dx;
+    }
+
+    trajectoryPoints.push({ cx, cy });
+    if (trajectoryPoints.length > TRAJ_MAX) trajectoryPoints.shift();
+}
+
+function _updateFps() {
+    const now = Date.now();
+    fpsTimestamps.push(now);
+    // Keep only timestamps within last 2 seconds
+    fpsTimestamps = fpsTimestamps.filter(t => now - t < 2000);
+    currentFps = fpsTimestamps.length / 2;
 }
 
 // Start the application
@@ -91,7 +182,6 @@ document.addEventListener('DOMContentLoaded', () => {
     initSocketIO();
     initializeConfidenceSlider();
     initializeTriggerLines();
-    updateFeedback(null);
     renderDetections();
 
     // Popover logic
@@ -141,7 +231,6 @@ function initSocketIO() {
         lastDetection = message;
         printDetection(message);
         renderDetections();
-        updateFeedback(message);
         renderCanvas();
     });
 
@@ -314,8 +403,10 @@ function renderCanvas() {
 
     _drawLine(ctx, lineA, '#8b1a1a', 'Linie A', hoverLine === 'A' || draggingLine === 'A', canvas.height);
     _drawLine(ctx, lineB, '#E05A2B', 'Linie B', hoverLine === 'B' || draggingLine === 'B', canvas.height);
+    _drawTrajectory(ctx, canvas.width, canvas.height);
     _drawBoundingBox(ctx, canvas.width, canvas.height);
     _drawTimingOverlay(ctx, canvas.width, canvas.height);
+    _drawFps(ctx, canvas.width);
 
     for (const p of particles) {
         ctx.save();
@@ -352,6 +443,49 @@ function _drawLine(ctx, x, color, label, highlighted, canvasHeight) {
     ctx.fillRect(cx - textW / 2, 6, textW, 20);
     ctx.fillStyle = '#fff';
     ctx.fillText(label, cx, 20);
+    ctx.restore();
+}
+
+function _drawTrajectory(ctx, w, h) {
+    if (trajectoryPoints.length < 2) return;
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    const n = trajectoryPoints.length;
+    for (let i = 1; i < n; i++) {
+        const alpha = 0.15 + 0.85 * (i / n);
+        // Color: white -> yellow -> orange based on state
+        const hue = timingState === 'timing' ? 45 : (timingState === 'done' ? 120 : 200);
+        ctx.strokeStyle = `hsla(${hue}, 100%, 65%, ${alpha})`;
+        ctx.beginPath();
+        ctx.moveTo(trajectoryPoints[i - 1].cx * w, trajectoryPoints[i - 1].cy * h);
+        ctx.lineTo(trajectoryPoints[i].cx * w, trajectoryPoints[i].cy * h);
+        ctx.stroke();
+    }
+    // Draw dot at latest position
+    const last = trajectoryPoints[n - 1];
+    ctx.fillStyle = timingState === 'timing' ? '#FFD700' : (timingState === 'done' ? '#4DF0C0' : '#fff');
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(last.cx * w, last.cy * h, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+}
+
+function _drawFps(ctx, w) {
+    if (currentFps <= 0) return;
+    ctx.save();
+    ctx.font = 'bold 13px Arial, sans-serif';
+    ctx.textAlign = 'right';
+    const label = `${currentFps.toFixed(1)} fps`;
+    const textW = ctx.measureText(label).width + 10;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(w - textW - 4, 4, textW + 4, 22);
+    ctx.fillStyle = '#aef';
+    ctx.fillText(label, w - 8, 20);
     ctx.restore();
 }
 
