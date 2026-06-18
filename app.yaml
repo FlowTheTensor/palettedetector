@@ -1,10 +1,9 @@
 name: PaletteDetector
 description: This example showcases object detection within a live feed from a USB camera.
-ports: []
+ports: [80]
 bricks:
 - arduino:video_object_detection:
     model: ei-model-847475-9
     variables:
       EI_OBJ_DETECTION_MODEL: /home/arduino/.arduino-bricks/ei-models/paletteDetector.eim
-- arduino:web_ui: {}
 icon: 📽️

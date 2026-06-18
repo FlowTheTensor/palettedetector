@@ -1,6 +1,7 @@
 # Palette Detektor – Zeitmessung
 
 Erkennt Paletten im Live-Videobild und misst die Zeit, die eine Palette benötigt, um zwei konfigurierbare Trigger-Linien zu passieren.
+Funktioniert nicht, da Arduino Brick zur Video-Objekt-Erkennung einen webserver mit socket.io startet, der 
 
 ## Funktionsweise
 

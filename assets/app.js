@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: Copyright (C) Arduino s.r.l. and/or its affiliated companies
 // SPDX-License-Identifier: MPL-2.0
 
-const socket = io(`http://${window.location.host}`);
-
 // ─── State ────────────────────────────────────────────────────────────────────
 let lineA = 256;   // pixel-space (0–1280)
 let lineB = 768;
@@ -36,24 +34,27 @@ let scans = [];
 const errorBox      = document.getElementById('errorBox');
 const detectionList = document.getElementById('detectionList');
 
-// ─── Socket.io ────────────────────────────────────────────────────────────────
-socket.on('connect', () => {
-    if (errorBox) { errorBox.style.display = 'none'; errorBox.textContent = ''; }
-});
-
-socket.on('disconnect', () => {
-    if (errorBox) {
-        errorBox.textContent = 'Verbindung zur Station unterbrochen.';
-        errorBox.style.display = 'block';
-    }
-});
-
-socket.on('detection', (msg) => {
-    lastDetection = msg;
-    checkTriggerLines(msg);
-    addToDetectionList(msg);
-    renderCanvas();
-});
+// ─── SSE connection ───────────────────────────────────────────────────────────
+function initSSE() {
+    const es = new EventSource('/events');
+    es.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        console.log('[det]', JSON.stringify(msg));
+        lastDetection = msg;
+        checkTriggerLines(msg);
+        addToDetectionList(msg);
+        renderCanvas();
+    };
+    es.onerror = () => {
+        if (errorBox) {
+            errorBox.textContent = 'Verbindung unterbrochen – reconnecting…';
+            errorBox.style.display = 'block';
+        }
+    };
+    es.onopen = () => {
+        if (errorBox) { errorBox.style.display = 'none'; errorBox.textContent = ''; }
+    };
+}
 
 // ─── Detection list ───────────────────────────────────────────────────────────
 function addToDetectionList(det) {
@@ -76,7 +77,8 @@ function renderDetections() {
         const li = document.createElement('li');
         const pct = Math.round(s.confidence * 1000) / 10;
         const time = new Date(s.timestamp).toLocaleTimeString('de-DE');
-        li.innerHTML = `<span class="det-label">${pct}% – ${s.content}</span><span class="det-time">${time}</span>`;
+        const coords = (s.x != null) ? ` (${s.x},${s.y} ${s.width}×${s.height})` : '';
+        li.innerHTML = `<span class="det-label">${pct}% – ${s.content}<small style="color:#999;font-weight:normal">${coords}</small></span><span class="det-time">${time}</span>`;
         detectionList.appendChild(li);
     });
 }
@@ -97,7 +99,11 @@ function initializeConfidenceSlider() {
         const label = document.getElementById('sliderVal');
         if (fill)  fill.style.width = pct + '%';
         if (label) { label.textContent = clamped.toFixed(2); label.style.left = pct + '%'; }
-        if (slider.dataset.changed) socket.emit('override_th', clamped);
+        fetch('/threshold', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ value: clamped })
+        }).catch(() => {});
     }
 
     slider.addEventListener('input', () => { slider.dataset.changed = '1'; sync(true); });
@@ -111,7 +117,7 @@ function getCenter(msg) {
         const bb = msg.bounding_boxes[0];
         if (bb.x != null) return bb.x + bb.width / 2;
     }
-    if (msg.x != null) return msg.x + msg.width / 2;
+    if (msg.x != null) return (msg.x + msg.width / 2) / (msg.src_w || 1280);
     return null;
 }
 
@@ -119,7 +125,8 @@ function checkTriggerLines(msg) {
     const rawCx = getCenter(msg);
     if (rawCx === null) return;
 
-    const cx = rawCx > 1 ? rawCx / 1280 : rawCx;
+    // getCenter now always returns normalized 0–1
+    const cx = rawCx;
     const la = lineA / 1280;
     const lb = lineB / 1280;
 
@@ -175,10 +182,10 @@ function resetTiming() {
 
 // ─── Trajectory ───────────────────────────────────────────────────────────────
 function _updateTrajectory(cx, msg) {
+    const srcH = msg.src_h || 960;
     let cy = 0.5;
-    const d = msg || lastDetection;
-    if (d && d.y != null && d.height != null) {
-        cy = (d.y > 1 || d.height > 1) ? (d.y + d.height / 2) / 960 : d.y + d.height / 2;
+    if (msg.y != null && msg.height != null) {
+        cy = (msg.y + msg.height / 2) / srcH;
     }
 
     if (trajectoryPoints.length > 0) {
@@ -280,19 +287,29 @@ function _drawBoundingBox(ctx) {
     if (d.x == null || d.y == null || d.width == null || d.height == null) return;
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
-    const px = (d.x > 1 || d.y > 1 || d.width > 1 || d.height > 1);
-    const sx = px ? w / 1280 : w;
-    const sy = px ? h / 960  : h;
+    // Use source dimensions sent by Python, fall back to 1280x960
+    const srcW = d.src_w || 1280;
+    const srcH = d.src_h || 960;
+    const sx = w / srcW;
+    const sy = h / srcH;
     const bx = d.x * sx, by = d.y * sy;
     const bw = d.width * sx, bh = d.height * sy;
     const label = `${d.content} (${(d.confidence * 100).toFixed(0)}%)`;
     ctx.save();
-    ctx.strokeStyle = '#8b1a1a';
-    ctx.lineWidth   = 2;
+    // Semi-transparent fill
+    ctx.fillStyle = 'rgba(139,26,26,0.15)';
+    ctx.fillRect(bx, by, bw, bh);
+    // Glowing stroke
+    ctx.strokeStyle = '#ff4444';
+    ctx.lineWidth   = 3;
+    ctx.shadowColor = '#ff4444';
+    ctx.shadowBlur  = 8;
     ctx.strokeRect(bx, by, bw, bh);
+    ctx.shadowBlur  = 0;
+    // Label
     ctx.font = 'bold 13px Arial,sans-serif';
     const tw = ctx.measureText(label).width + 10;
-    ctx.fillStyle = '#8b1a1a';
+    ctx.fillStyle = '#ff4444';
     ctx.fillRect(bx, by - 22, tw, 20);
     ctx.fillStyle = '#fff';
     ctx.fillText(label, bx + 5, by - 7);
@@ -439,6 +456,7 @@ function initializeTriggerLines() {
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
+    initSSE();
     initializeConfidenceSlider();
     initializeTriggerLines();
     _syncTimingDOM();
