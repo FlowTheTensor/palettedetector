@@ -1,3 +1,4 @@
+
 # Palette Detektor – Zeitmessung
 
 Erkennt Paletten im Live-Videobild und misst die Zeit, die eine Palette benötigt, um zwei konfigurierbare Trigger-Linien zu passieren.
@@ -69,3 +70,4 @@ assets/
 python/
   main.py       – Backend: Objekterkennung, Bounding-Box-Daten an UI senden
 ```
+<img width="2297" height="1634" alt="PalettenDetektor" src="https://github.com/user-attachments/assets/5efde9f9-425f-461c-baac-a1f3bc5e0b81" />
