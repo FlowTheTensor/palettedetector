@@ -20,6 +20,10 @@ Die Messung funktioniert unabhängig von der Fahrtrichtung.
 | `web_ui` | Web-Interface, WebSocket-Kommunikation zwischen Backend und Browser |
 | `video_objectdetection` | Objekterkennung im Live-Kamerabild, liefert Bounding Boxes |
 
+## Eigenes Modell trainieren
+
+Wie ihr das Modell zur Palettenerkennung in Edge Impulse trainiert und auf den Arduino UNO Q bringt, steht Schritt für Schritt in der [Anleitung Edge Impulse](anleitung-edge-impulse/README.md).
+
 ## Hardware
 
 - Arduino UNO Q
